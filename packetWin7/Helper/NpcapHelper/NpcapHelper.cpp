@@ -428,7 +428,7 @@ VOID GetAnswerToRequest( LPCSTR pchRequest,
 	DWORD dwError;
 	HANDLE hFile = getDeviceHandleInternal(pchRequest, &dwError);
 	TRACE_PRINT1("Driver Handle: %0p\n", hFile);
-	if (hFile)
+	if (hFile != INVALID_HANDLE_VALUE)
 	{
 		char buf[BUFSIZE];
 		sprintf_s(buf, BUFSIZE, "%p,%lu", hFile, dwError);
