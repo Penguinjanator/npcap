@@ -144,8 +144,8 @@ static HANDLE getDeviceHandleInternal(_In_ LPCWSTR SymbolicLink, _Out_ _On_failu
 
 	if (!bResult)
 	{
-		TRACE_PRINT1("DuplicateHandle failed, GLE=%d.\n", GetLastError());
-		*pdwError = 1234;
+		*pdwError = GetLastError();
+		TRACE_PRINT1("DuplicateHandle failed, GLE=%d.\n", *pdwError);
 		return INVALID_HANDLE_VALUE;
 	}
 	else
