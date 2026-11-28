@@ -95,15 +95,6 @@
 
 int g_sourcePID = 0;
 
-typedef struct _DeviceCache
-{
-	CHAR SymbolicLinkA[BUFSIZE];
-	HANDLE handle;
-	_DeviceCache *next;
-} DeviceCache;
-
-DeviceCache *g_DeviceCache = NULL;
-
 DWORD WINAPI InstanceThread(LPVOID);
 
 VOID GetAnswerToRequest(_In_ const NPCAP_HELPER_REQUEST *pRequest,
@@ -142,10 +133,10 @@ static HANDLE getDeviceHandleInternal(_In_ LPCWSTR SymbolicLink, _Out_ _On_failu
 		return INVALID_HANDLE_VALUE;
 	}
 
-	bResult = DuplicateHandle(GetCurrentProcess(), 
-		hFile, 
+	bResult = DuplicateHandle(GetCurrentProcess(),
+		hFile,
 		hClientProcess,
-		&hFileDup, 
+		&hFileDup,
 		GENERIC_WRITE | GENERIC_READ,
 		FALSE,
 		// hFile will be closed regardless of error:
@@ -240,15 +231,14 @@ BOOL createPipe(LPCSTR pipeName) noexcept
 		return FALSE;
 	}
 	SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
-	// The main loop creates an instance of the named pipe and 
-	// then waits for a client to connect to it. When the client 
-	// connects, a thread is created to handle communications 
+	// The main loop creates an instance of the named pipe and
+	// then waits for a client to connect to it. When the client
+	// connects, a thread is created to handle communications
 	// with that client, and this loop is free to wait for the
 	// next client connect request. It is an infinite loop.
 
-	for (;;) 
-	{ 
-
+	for (;;)
+	{
 		TRACE_PRINT1("\nPipe Server: Main thread awaiting client connection on %s\n", lpszPipename);
 		hPipe = CreateNamedPipeA( 
 			lpszPipename,             // pipe name 
@@ -259,35 +249,29 @@ BOOL createPipe(LPCSTR pipeName) noexcept
 			PIPE_UNLIMITED_INSTANCES, // max. instances  
 			RESPONSE_SIZE,            // output buffer size
 			REQUEST_SIZE,             // input buffer size
-			0,                        // client time-out 
-			&sa);                    // default security attribute 
+			0,                        // client time-out
+			&sa);                    // default security attribute
 
-		if (hPipe == INVALID_HANDLE_VALUE) 
+		if (hPipe == INVALID_HANDLE_VALUE)
 		{
 			TRACE_PRINT1("CreateNamedPipe failed, GLE=%d.\n", GetLastError());
 			return FALSE;
 		}
 
-		// Wait for the client to connect; if it succeeds, 
-		// the function returns a nonzero value. If the function
-		// returns zero, GetLastError returns ERROR_PIPE_CONNECTED. 
+		fConnected = ConnectNamedPipe(hPipe, NULL) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
 
-		fConnected = ConnectNamedPipe(hPipe, NULL) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED); 
-
-		if (fConnected) 
-		{ 
-			TRACE_PRINT("Client connected, creating a processing thread.\n");
-
-			// Create a thread for this client. 
-			hThread = CreateThread( 
-				NULL,              // no security attribute 
-				0,                 // default stack size 
+		if (fConnected)
+		{
+			// Create a thread for this client.
+			hThread = CreateThread(
+				NULL,              // no security attribute
+				0,                 // default stack size
 				InstanceThread,    // thread proc
-				(LPVOID) hPipe,    // thread parameter 
-				0,                 // not suspended 
-				&dwThreadId);      // returns thread ID 
+				hPipe,             // thread parameter
+				0,                 // not suspended
+				&dwThreadId);      // returns thread ID
 
-			if (hThread == NULL) 
+			if (hThread == NULL)
 			{
 				TRACE_PRINT1("CreateThread failed, GLE=%d.\n", GetLastError());
 				return FALSE;
@@ -308,7 +292,7 @@ DWORD WINAPI InstanceThread(LPVOID lpvParam)
 // the main loop to continue executing, potentially creating more threads of
 // of this procedure to run concurrently, depending on the number of incoming
 // client connections.
-{ 
+{
 	HANDLE hHeap      = GetProcessHeap();
 	NPCAP_HELPER_REQUEST Request = {};
 	NPCAP_HELPER_RESPONSE Reply = {};
@@ -332,24 +316,24 @@ DWORD WINAPI InstanceThread(LPVOID lpvParam)
 	// Print verbose messages. In production code, this should be for debugging only.
 	TRACE_PRINT("InstanceThread created, receiving and processing messages.\n");
 
-	// The thread's parameter is a handle to a pipe object instance. 
+	// The thread's parameter is a handle to a pipe object instance.
 
-	hPipe = (HANDLE) lpvParam; 
+	hPipe = lpvParam;
 
 	// Loop until done reading
-	while (1) 
-	{ 
+	while (1)
+	{
 		// Read client requests from the pipe. This simplistic code only allows messages
 		// up to REQUEST_SIZE characters in length.
-		fSuccess = ReadFile( 
-			hPipe,        // handle to pipe 
+		fSuccess = ReadFile(
+			hPipe,        // handle to pipe
 			&Request,    // buffer to receive data
 			sizeof(Request), // size of buffer
-			&cbBytesRead, // number of bytes read 
-			NULL);        // not overlapped I/O 
+			&cbBytesRead, // number of bytes read
+			NULL);        // not overlapped I/O
 
 		if (!fSuccess || cbBytesRead == 0)
-		{   
+		{
 			if (GetLastError() == ERROR_BROKEN_PIPE)
 			{
 				TRACE_PRINT("InstanceThread: client disconnected.\n");
@@ -374,28 +358,28 @@ DWORD WINAPI InstanceThread(LPVOID lpvParam)
             GetAnswerToRequest(&Request, &Reply);
         }
 
-		// Write the reply to the pipe. 
-		fSuccess = WriteFile( 
-			hPipe,        // handle to pipe 
+		// Write the reply to the pipe.
+		fSuccess = WriteFile(
+			hPipe,        // handle to pipe
 			&Reply,     // buffer to write from
 			sizeof(Reply), // number of bytes to write
-			&cbWritten,   // number of bytes written 
-			NULL);        // not overlapped I/O 
+			&cbWritten,   // number of bytes written
+			NULL);        // not overlapped I/O
 
 		if (!fSuccess || sizeof(Reply) != cbWritten)
-		{   
+		{
 			TRACE_PRINT1("InstanceThread WriteFile failed, GLE=%d.\n", GetLastError());
 			break;
 		}
 	}
 
-	// Flush the pipe to allow the client to read the pipe's contents 
-	// before disconnecting. Then disconnect the pipe, and close the 
-	// handle to this pipe instance. 
+	// Flush the pipe to allow the client to read the pipe's contents
+	// before disconnecting. Then disconnect the pipe, and close the
+	// handle to this pipe instance.
 
-	FlushFileBuffers(hPipe); 
-	DisconnectNamedPipe(hPipe); 
-	CloseHandle(hPipe); 
+	FlushFileBuffers(hPipe);
+	DisconnectNamedPipe(hPipe);
+	CloseHandle(hPipe);
 
 	TRACE_EXIT("InstanceThread");
 	terminateSelf();
