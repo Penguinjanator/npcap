@@ -86,8 +86,10 @@
 #include <strsafe.h>
 //#define _DBG
 #include "../debug.h"
+#include "HelperProtocol.h"
 
-#define BUFSIZE 512
+#define REQUEST_SIZE sizeof(NPCAP_HELPER_REQUEST)
+#define RESPONSE_SIZE sizeof(NPCAP_HELPER_RESPONSE)
 
 #pragma comment(linker, "/subsystem:\"windows\" /entry:\"mainCRTStartup\"")
 
@@ -104,9 +106,8 @@ DeviceCache *g_DeviceCache = NULL;
 
 DWORD WINAPI InstanceThread(LPVOID);
 
-VOID GetAnswerToRequest(_In_reads_bytes_(BUFSIZE) LPCSTR pchRequest,
-	_Out_writes_bytes_to_(BUFSIZE, *pchBytes) LPSTR pchReply,
-	LPDWORD pchBytes);
+VOID GetAnswerToRequest(_In_ const NPCAP_HELPER_REQUEST *pRequest,
+	_Out_ NPCAP_HELPER_RESPONSE *pReply) noexcept;
 
 
 void terminateSelf() noexcept
@@ -117,18 +118,19 @@ void terminateSelf() noexcept
 
 _Must_inspect_result_
 _Success_(return != INVALID_HANDLE_VALUE)
-HANDLE getDeviceHandleInternal(_In_ LPCSTR SymbolicLinkA, _Out_ _On_failure_(_Out_range_(1,MAXDWORD)) DWORD *pdwError)
+static HANDLE getDeviceHandleInternal(_In_ LPCWSTR SymbolicLink, _Out_ _On_failure_(_Out_range_(1,MAXDWORD)) DWORD *pdwError) noexcept
 {
-	HANDLE hFile = CreateFileA(SymbolicLinkA, GENERIC_WRITE | GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0);
+	HANDLE hFile = CreateFileW(SymbolicLink, GENERIC_WRITE | GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0);
 	HANDLE hFileDup;
 	BOOL bResult;
 	HANDLE hClientProcess;
+    *pdwError = ERROR_SUCCESS;
 
 	TRACE_PRINT1("Original handle: %08p.\n", hFile);
 	if (hFile == INVALID_HANDLE_VALUE)
 	{
 		*pdwError = GetLastError();
-		TRACE_PRINT1("CreateFileA failed, GLE=%d.\n", *pdwError);
+		TRACE_PRINT1("CreateFileW failed, GLE=%d.\n", *pdwError);
 		return INVALID_HANDLE_VALUE;
 	}
 	hClientProcess = OpenProcess(PROCESS_DUP_HANDLE, FALSE, g_sourcePID);
@@ -255,8 +257,8 @@ BOOL createPipe(LPCSTR pipeName) noexcept
 			PIPE_READMODE_MESSAGE |   // message-read mode 
 			PIPE_WAIT,                // blocking mode 
 			PIPE_UNLIMITED_INSTANCES, // max. instances  
-			BUFSIZE,                  // output buffer size 
-			BUFSIZE,                  // input buffer size 
+			RESPONSE_SIZE,            // output buffer size
+			REQUEST_SIZE,             // input buffer size
 			0,                        // client time-out 
 			&sa);                    // default security attribute 
 
@@ -308,10 +310,10 @@ DWORD WINAPI InstanceThread(LPVOID lpvParam)
 // client connections.
 { 
 	HANDLE hHeap      = GetProcessHeap();
-	char* pchRequest = (char*) HeapAlloc(hHeap, 0, BUFSIZE * sizeof(TCHAR));
-	char* pchReply   = (char*) HeapAlloc(hHeap, 0, BUFSIZE * sizeof(char));
+	NPCAP_HELPER_REQUEST Request = {};
+	NPCAP_HELPER_RESPONSE Reply = {};
 
-	DWORD cbBytesRead = 0, cbReplyBytes = 0, cbWritten = 0; 
+	DWORD cbBytesRead = 0, cbWritten = 0;
 	BOOL fSuccess = FALSE;
 	HANDLE hPipe  = NULL;
 	TRACE_ENTER("InstanceThread");
@@ -323,28 +325,8 @@ DWORD WINAPI InstanceThread(LPVOID lpvParam)
 	{
 		TRACE_PRINT( "\nERROR - Pipe Server Failure:\n");
 		TRACE_PRINT( "   InstanceThread got an unexpected NULL value in lpvParam.\n");
-		TRACE_PRINT( "   InstanceThread exitting.\n");
-		if (pchReply != NULL) HeapFree(hHeap, 0, pchReply);
-		if (pchRequest != NULL) HeapFree(hHeap, 0, pchRequest);
-		return (DWORD)-1;
-	}
-
-	if (pchRequest == NULL)
-	{
-		TRACE_PRINT( "\nERROR - Pipe Server Failure:\n");
-		TRACE_PRINT( "   InstanceThread got an unexpected NULL heap allocation.\n");
-		TRACE_PRINT( "   InstanceThread exitting.\n");
-		if (pchReply != NULL) HeapFree(hHeap, 0, pchReply);
-		return (DWORD)-1;
-	}
-
-	if (pchReply == NULL)
-	{
-		TRACE_PRINT( "\nERROR - Pipe Server Failure:\n");
-		TRACE_PRINT( "   InstanceThread got an unexpected NULL heap allocation.\n");
-		TRACE_PRINT( "   InstanceThread exitting.\n");
-		if (pchRequest != NULL) HeapFree(hHeap, 0, pchRequest);
-		return (DWORD)-1;
+		TRACE_PRINT( "   InstanceThread exiting.\n");
+		return ERROR_INVALID_PARAMETER;
 	}
 
 	// Print verbose messages. In production code, this should be for debugging only.
@@ -358,11 +340,11 @@ DWORD WINAPI InstanceThread(LPVOID lpvParam)
 	while (1) 
 	{ 
 		// Read client requests from the pipe. This simplistic code only allows messages
-		// up to BUFSIZE characters in length.
+		// up to REQUEST_SIZE characters in length.
 		fSuccess = ReadFile( 
 			hPipe,        // handle to pipe 
-			pchRequest,    // buffer to receive data 
-			BUFSIZE*sizeof(TCHAR), // size of buffer 
+			&Request,    // buffer to receive data
+			sizeof(Request), // size of buffer
 			&cbBytesRead, // number of bytes read 
 			NULL);        // not overlapped I/O 
 
@@ -379,18 +361,28 @@ DWORD WINAPI InstanceThread(LPVOID lpvParam)
 			break;
 		}
 
-		// Process the incoming message.
-		GetAnswerToRequest(pchRequest, pchReply, &cbReplyBytes); 
+        // Validate incoming message size
+        if (cbBytesRead < offsetof(NPCAP_HELPER_REQUEST, deviceName) ||
+                cbBytesRead != Request.requestSize) {
+            Reply.version = NPCAP_HELPER_PROTOCOL_VERSION;
+            Reply.responseSize = RESPONSE_SIZE;
+			Reply.handle = reinterpret_cast<ULONG_PTR>(INVALID_HANDLE_VALUE);
+            Reply.status = ERROR_BAD_LENGTH;
+        }
+        else {
+            // Process the incoming message.
+            GetAnswerToRequest(&Request, &Reply);
+        }
 
 		// Write the reply to the pipe. 
 		fSuccess = WriteFile( 
 			hPipe,        // handle to pipe 
-			pchReply,     // buffer to write from 
-			cbReplyBytes, // number of bytes to write 
+			&Reply,     // buffer to write from
+			sizeof(Reply), // number of bytes to write
 			&cbWritten,   // number of bytes written 
 			NULL);        // not overlapped I/O 
 
-		if (!fSuccess || cbReplyBytes != cbWritten)
+		if (!fSuccess || sizeof(Reply) != cbWritten)
 		{   
 			TRACE_PRINT1("InstanceThread WriteFile failed, GLE=%d.\n", GetLastError());
 			break;
@@ -405,48 +397,28 @@ DWORD WINAPI InstanceThread(LPVOID lpvParam)
 	DisconnectNamedPipe(hPipe); 
 	CloseHandle(hPipe); 
 
-	HeapFree(hHeap, 0, pchRequest);
-	HeapFree(hHeap, 0, pchReply);
-
 	TRACE_EXIT("InstanceThread");
 	terminateSelf();
 	return 1;
 }
 
 _Use_decl_annotations_
-VOID GetAnswerToRequest( LPCSTR pchRequest,
-						LPSTR pchReply, 
-						LPDWORD pchBytes )
-						// This routine is a simple function to print the client request to the console
-						// and populate the reply buffer with a default data string. This is where you
-						// would put the actual client request processing code that runs in the context
-						// of an instance thread. Keep in mind the main thread will continue to wait for
-						// and receive other client connections while the instance thread is working.
+VOID GetAnswerToRequest( const NPCAP_HELPER_REQUEST *pRequest,
+						NPCAP_HELPER_RESPONSE *pReply) noexcept
 {
-	TRACE_PRINT1("Client Request String:\"%s\"\n", pchRequest);
+    pReply->version = NPCAP_HELPER_PROTOCOL_VERSION;
+    pReply->responseSize = RESPONSE_SIZE;
+    pReply->handle = reinterpret_cast<ULONG_PTR>(INVALID_HANDLE_VALUE);
 
-	DWORD dwError;
-	HANDLE hFile = getDeviceHandleInternal(pchRequest, &dwError);
-	TRACE_PRINT1("Driver Handle: %0p\n", hFile);
-	if (hFile != INVALID_HANDLE_VALUE)
-	{
-		char buf[BUFSIZE];
-		sprintf_s(buf, BUFSIZE, "%p,%lu", hFile, dwError);
-		strcpy_s(pchReply, BUFSIZE, buf);
-		*pchBytes = (DWORD) strlen(buf) * sizeof(char);
-	}
-	else
-	{
-		// Check the outgoing message to make sure it's not too long for the buffer.
-		if (FAILED(StringCchCopyA( pchReply, BUFSIZE, "default answer from server")))
-		{
-			*pchBytes = 0;
-			pchReply[0] = 0;
-			TRACE_PRINT("StringCchCopy failed, no outgoing message.\n");
-			return;
-		}
-		*pchBytes = (DWORD) (strlen(pchReply) + 1) * sizeof(char);
-	}
+    if (pRequest->version != NPCAP_HELPER_PROTOCOL_VERSION) {
+        pReply->status = RPC_S_INVALID_VERS_OPTION;
+    }
+    else if (pRequest->operation != NPCAP_HELPER_REQUEST_OP_HANDLE) {
+        pReply->status = RPC_S_CANNOT_SUPPORT;
+    }
+    else {
+        pReply->handle = reinterpret_cast<ULONG_PTR>(getDeviceHandleInternal(pRequest->deviceName, &pReply->status));
+    }
 }
 
 int main(int argc, char* argv[])

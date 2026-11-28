@@ -116,6 +116,8 @@
 #include <ip2string.h>
 
 #include <map>
+#include "../Helper/NpcapHelper/HelperProtocol.h"
+
 using namespace std;
 
 
@@ -360,10 +362,11 @@ static HANDLE NpcapConnect(const char *pipeName)
 static HANDLE NpcapRequestHandle(const char *sMsg, DWORD *pdwError)
 {
 	HANDLE hd = INVALID_HANDLE_VALUE;
-	LPCSTR lpvMessage = sMsg;
-	char  chBuf[BUFSIZE] = { 0 };
+	NPCAP_HELPER_REQUEST Request = {};
+    NPCAP_HELPER_RESPONSE Response = {};
+    size_t cchRemaining;
 	BOOL   fSuccess = FALSE;
-	DWORD  cbRead, cbToWrite, cbWritten, dwMode;
+	DWORD  cbRead, cbWritten, dwMode;
 	HANDLE hPipe = g_hNpcapHelperPipe;
 
 	TRACE_ENTER();
@@ -389,14 +392,23 @@ static HANDLE NpcapRequestHandle(const char *sMsg, DWORD *pdwError)
 	}
 
 	// Send a message to the pipe server.
-
-	cbToWrite = (DWORD) (strlen(lpvMessage) + 1)*sizeof(char);
-	TRACE_PRINT2("\nSending %d byte message: \"%hs\"\n", cbToWrite, lpvMessage);
+    if (FAILED(StringCchPrintfExW(
+                Request.deviceName, _countof(Request.deviceName),
+                NULL, &cchRemaining, STRSAFE_NO_TRUNCATION,
+                L"%hs", sMsg)))
+    {
+        *pdwError = ERROR_BUFFER_OVERFLOW;
+        TRACE_PRINT1("Unable to format %s as wide string.\n", sMsg);
+        goto Exit;
+    }
+    Request.version = NPCAP_HELPER_PROTOCOL_VERSION;
+    Request.operation = NPCAP_HELPER_REQUEST_OP_HANDLE;
+    Request.requestSize = sizeof(NPCAP_HELPER_REQUEST) - ((DWORD)cchRemaining * sizeof(WCHAR));
 
 	fSuccess = WriteFile(
 		hPipe,                  // pipe handle
-		lpvMessage,             // message
-		cbToWrite,              // message length
+		&Request,               // message
+		Request.requestSize,    // message length
 		&cbWritten,             // bytes written
 		NULL);                  // not overlapped
 
@@ -411,8 +423,8 @@ static HANDLE NpcapRequestHandle(const char *sMsg, DWORD *pdwError)
 
 	fSuccess = ReadFile(
 			hPipe,    // pipe handle
-			chBuf,    // buffer to receive reply
-			BUFSIZE*sizeof(char),  // size of buffer
+			&Response,    // buffer to receive reply
+			sizeof(Response),  // size of buffer
 			&cbRead,  // number of bytes read
 			NULL);    // not overlapped
 
@@ -429,13 +441,14 @@ static HANDLE NpcapRequestHandle(const char *sMsg, DWORD *pdwError)
 		goto Exit;
 	}
 
-	int nFields = _snscanf_s(chBuf, cbRead, "%p,%lu", &hd, pdwError);
-	if (nFields != 2)
-	{
-		*pdwError = ERROR_OPEN_FAILED;
-		hd = INVALID_HANDLE_VALUE;
-		goto Exit;
-	}
+    if (cbRead < sizeof(Response) || Response.responseSize > cbRead)
+    {
+        *pdwError = ERROR_BAD_LENGTH;
+        goto Exit;
+    }
+
+    *pdwError = Response.status;
+    hd = (HANDLE) Response.handle;
 	TRACE_PRINT1("Received Driver Handle: %0p\n", hd);
 Exit:
 	TRACE_EXIT();
