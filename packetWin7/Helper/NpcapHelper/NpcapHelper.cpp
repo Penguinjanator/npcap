@@ -146,14 +146,14 @@ static HANDLE getDeviceHandleInternal(_In_ LPCWSTR SymbolicLink, _Out_ _On_failu
 	{
 		*pdwError = GetLastError();
 		TRACE_PRINT1("DuplicateHandle failed, GLE=%d.\n", *pdwError);
-		return INVALID_HANDLE_VALUE;
+		hFileDup = INVALID_HANDLE_VALUE;
 	}
 	else
 	{
 		TRACE_PRINT1("Duplicated handle: %08p.\n", hFileDup);
-		*pdwError = 0;
-		return hFileDup;
 	}
+	CloseHandle(hClientProcess);
+	return hFileDup;
 }
 
 BOOL createPipe(LPCSTR pipeName) noexcept
