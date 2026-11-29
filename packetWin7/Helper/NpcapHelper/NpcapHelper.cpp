@@ -111,12 +111,21 @@ _Must_inspect_result_
 _Success_(return != INVALID_HANDLE_VALUE)
 static HANDLE getDeviceHandleInternal(_In_ LPCWSTR SymbolicLink, _Out_ _On_failure_(_Out_range_(1,MAXDWORD)) DWORD *pdwError) noexcept
 {
-	HANDLE hFile = CreateFileW(SymbolicLink, GENERIC_WRITE | GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0);
+	HANDLE hFile = INVALID_HANDLE_VALUE;
 	HANDLE hFileDup;
 	BOOL bResult;
 	HANDLE hClientProcess;
-    *pdwError = ERROR_SUCCESS;
+	*pdwError = ERROR_SUCCESS;
+#define SYMBOLIC_LINK_PREFIX (L"\\\\.\\Global\\" NPF_DEVICE_NAMES_PREFIX)
+	static const size_t SYMBOLIC_LINK_PREFIX_LEN = wcslen(SYMBOLIC_LINK_PREFIX);
 
+	if (0 != _wcsnicmp(SymbolicLink, SYMBOLIC_LINK_PREFIX, SYMBOLIC_LINK_PREFIX_LEN))
+	{
+		*pdwError = ERROR_BAD_PATHNAME;
+		return INVALID_HANDLE_VALUE;
+	}
+
+	hFile = CreateFileW(SymbolicLink, GENERIC_WRITE | GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, 0);
 	TRACE_PRINT1("Original handle: %08p.\n", hFile);
 	if (hFile == INVALID_HANDLE_VALUE)
 	{
