@@ -1,3 +1,8 @@
+## Unreleased changes
+
+* Renamed DriverQuery.exe to NpcapQuery.exe to avoid conflict with Windows built-in
+  utility. Fixes [#861](https://issues.npcap.org/861).
+
 ## Npcap 1.90 [2026-10-21]
 
 * Fix an incompatibility between NPFInstall.exe and the older drivers installed

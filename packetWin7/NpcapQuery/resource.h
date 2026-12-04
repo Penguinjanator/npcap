@@ -1,6 +1,6 @@
 //{{NO_DEPENDENCIES}}
 // Microsoft Visual C++ generated include file.
-// Used by DriverQuery.rc
+// Used by NpcapQuery.rc
 
 // Next default values for new objects
 // 

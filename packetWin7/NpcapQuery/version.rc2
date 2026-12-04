@@ -29,10 +29,10 @@ BEGIN
 			VALUE "CompanyName",       WINPCAP_COMPANY_NAME
 			VALUE "FileDescription",   "Diagnostic and Debugging query tool for Npcap"
 			VALUE "FileVersion",       WINPCAP_VER_STRING
-			VALUE "InternalName",      "DriverQuery.exe"
+			VALUE "InternalName",      "NpcapQuery.exe"
 			VALUE "LegalCopyright",    WINPCAP_COPYRIGHT_STRING
 			VALUE "LegalTrademarks",   ""
-			VALUE "OriginalFilename",  "DriverQuery.exe"
+			VALUE "OriginalFilename",  "NpcapQuery.exe"
 			VALUE "ProductName",       WINPCAP_PRODUCT_NAME
 			VALUE "ProductVersion",    WINPCAP_VER_STRING
             VALUE "Build Description", WINPCAP_BUILD_DESCRIPTION

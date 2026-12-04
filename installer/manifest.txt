@@ -5,7 +5,7 @@ INSTDIR\CheckStatus.bat
 INSTDIR\LICENSE
 INSTDIR\NPFInstall.exe
 INSTDIR\Uninstall.exe
-INSTDIR\DriverQuery.exe
+INSTDIR\NpcapQuery.exe
 INSTDIR\npcap.sys
 INSTDIR\npcap.cat
 INSTDIR\npcap.inf

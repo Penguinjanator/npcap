@@ -15,7 +15,7 @@ Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "WlanHelper", "..\WlanHelper
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "NPFInstall", "..\NPFInstall\NPFInstall\NPFInstall.vcxproj", "{5D8A2717-4F35-4402-B868-45612D27291B}"
 EndProject
-Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "DriverQuery", "..\DriverQuery\DriverQuery.vcxproj", "{C87689C8-9CEE-4E97-953C-7C981385522F}"
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "NpcapQuery", "..\NpcapQuery\NpcapQuery.vcxproj", "{C87689C8-9CEE-4E97-953C-7C981385522F}"
 	ProjectSection(ProjectDependencies) = postProject
 		{17D62EEB-EABF-4D94-B1FF-BCDAAFA7DA52} = {17D62EEB-EABF-4D94-B1FF-BCDAAFA7DA52}
 	EndProjectSection
