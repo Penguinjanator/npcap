@@ -331,8 +331,12 @@ static HANDLE NpcapConnect(const char *pipeName)
 	{
 		hPipe = CreateFileA(
 			lpszPipename,   // pipe name
-			GENERIC_READ |  // read and write access
-			GENERIC_WRITE,
+			FILE_READ_DATA |
+			FILE_WRITE_DATA |
+			FILE_READ_ATTRIBUTES |
+			FILE_WRITE_ATTRIBUTES |
+			READ_CONTROL |
+			SYNCHRONIZE,
 			0,              // no sharing
 			NULL,           // default security attributes
 			OPEN_EXISTING,  // opens existing pipe
@@ -403,7 +407,7 @@ static HANDLE NpcapRequestHandle(const char *sMsg, DWORD *pdwError)
     }
     Request.version = NPCAP_HELPER_PROTOCOL_VERSION;
     Request.operation = NPCAP_HELPER_REQUEST_OP_HANDLE;
-    Request.requestSize = sizeof(NPCAP_HELPER_REQUEST) - ((DWORD)cchRemaining * sizeof(WCHAR));
+    Request.requestSize = sizeof(NPCAP_HELPER_REQUEST);
 
 	fSuccess = WriteFile(
 		hPipe,                  // pipe handle
@@ -448,7 +452,7 @@ static HANDLE NpcapRequestHandle(const char *sMsg, DWORD *pdwError)
     }
 
     *pdwError = Response.status;
-    hd = (HANDLE) Response.handle;
+    hd = WIRE_TO_HANDLE(Response.handle);
 	TRACE_PRINT1("Received Driver Handle: %0p\n", hd);
 Exit:
 	TRACE_EXIT();

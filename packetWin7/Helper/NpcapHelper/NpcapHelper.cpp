@@ -84,42 +84,206 @@
 #include <tchar.h>
 #include <windows.h>
 #include <strsafe.h>
+#include <process.h>
 //#define _DBG
 #include "../debug.h"
 #include "HelperProtocol.h"
+#include "../../../Common/WpcapNames.h"
 
 #define REQUEST_SIZE sizeof(NPCAP_HELPER_REQUEST)
 #define RESPONSE_SIZE sizeof(NPCAP_HELPER_RESPONSE)
 
 #pragma comment(linker, "/subsystem:\"windows\" /entry:\"mainCRTStartup\"")
 
-int g_sourcePID = 0;
+/* Each instance of NpcapHelper.exe is tied to a parent process, identified by
+ * PID on the command-line. Any process owned by the same user SID as that
+ * process can access the named pipe to request capture handles. */
+DWORD g_sourcePID = 0;
 
-DWORD WINAPI InstanceThread(LPVOID);
+unsigned int __stdcall InstanceThread(void *lpvParam);
 
-VOID GetAnswerToRequest(_In_ const NPCAP_HELPER_REQUEST *pRequest,
+VOID GetAnswerToRequest(_In_ HANDLE hClientProcess,
+	_In_ const NPCAP_HELPER_REQUEST *pRequest,
 	_Out_ NPCAP_HELPER_RESPONSE *pReply) noexcept;
 
 
+LONG g_ThreadCounter = 0;
 void terminateSelf() noexcept
 {
-	HANDLE hself = GetCurrentProcess();
-	TerminateProcess(hself, 0);
+	/* Once the last concurrent client has disconnected, we terminate. */
+	if (InterlockedDecrement(&g_ThreadCounter) <= 0) {
+		HANDLE hself = GetCurrentProcess();
+		TerminateProcess(hself, 0);
+	}
 }
+
+// Adjusts one or more privileges on hToken (which must have TOKEN_ADJUST_PRIVILEGES,
+// plus TOKEN_QUERY if ppPreviousState is non-NULL).
+// If ppPreviousState is non-NULL, the caller must free *ppPreviousState with HeapFree(GetProcessHeap(), 0, ...).
+BOOL SetPrivileges(
+	_In_ HANDLE hToken,
+	_In_reads_(dwPrivilegeCount) const LPCWSTR* lpszPrivileges,
+	_In_ DWORD dwPrivilegeCount,
+	_In_ BOOL bEnablePrivilege,
+	_Out_opt_ PTOKEN_PRIVILEGES* ppPreviousState = NULL) noexcept
+{
+	if (ppPreviousState != NULL)
+	{
+		*ppPreviousState = NULL;
+	}
+	if (hToken == NULL || lpszPrivileges == NULL || dwPrivilegeCount == 0)
+	{
+		SetLastError(ERROR_INVALID_PARAMETER);
+		return FALSE;
+	}
+
+	HANDLE hHeap = GetProcessHeap();
+	const DWORD cbState = sizeof(TOKEN_PRIVILEGES) + (dwPrivilegeCount - 1) * sizeof(LUID_AND_ATTRIBUTES);
+	PTOKEN_PRIVILEGES pNewState = static_cast<PTOKEN_PRIVILEGES>(HeapAlloc(hHeap, HEAP_ZERO_MEMORY, cbState));
+	if (pNewState == NULL)
+	{
+		SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+		return FALSE;
+	}
+
+	PTOKEN_PRIVILEGES pPrevState = NULL;
+	if (ppPreviousState != NULL)
+	{
+		pPrevState = static_cast<PTOKEN_PRIVILEGES>(HeapAlloc(hHeap, HEAP_ZERO_MEMORY, cbState));
+		if (pPrevState == NULL)
+		{
+			HeapFree(hHeap, 0, pNewState);
+			SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+			return FALSE;
+		}
+	}
+
+	pNewState->PrivilegeCount = dwPrivilegeCount;
+	for (DWORD i = 0; i < dwPrivilegeCount; ++i)
+	{
+		if (lpszPrivileges[i] == NULL ||
+			!LookupPrivilegeValue(NULL, lpszPrivileges[i], &pNewState->Privileges[i].Luid))
+		{
+			DWORD dwErr = (lpszPrivileges[i] == NULL) ? ERROR_INVALID_PARAMETER : GetLastError();
+			TRACE_PRINT1("LookupPrivilegeValue failed: %#x\n", dwErr);
+			if (pPrevState != NULL) HeapFree(hHeap, 0, pPrevState);
+			HeapFree(hHeap, 0, pNewState);
+			SetLastError(dwErr);
+			return FALSE;
+		}
+		pNewState->Privileges[i].Attributes = bEnablePrivilege ? SE_PRIVILEGE_ENABLED : 0;
+	}
+
+	DWORD cbReturnLength = 0;
+	BOOL ok = AdjustTokenPrivileges(
+		hToken,
+		FALSE,
+		pNewState,
+		(pPrevState != NULL) ? cbState : 0,
+		pPrevState,
+		(pPrevState != NULL) ? &cbReturnLength : NULL);
+	DWORD dwErr = GetLastError();
+
+	HeapFree(hHeap, 0, pNewState);
+
+	// AdjustTokenPrivileges returns TRUE even when some or all privileges were not assigned.
+	if (!ok || dwErr == ERROR_NOT_ALL_ASSIGNED)
+	{
+		if (dwErr == ERROR_SUCCESS)
+		{
+			dwErr = ERROR_NOT_ALL_ASSIGNED;
+		}
+		TRACE_PRINT1("AdjustTokenPrivileges failed: %#x\n", dwErr);
+		if (pPrevState != NULL)
+		{
+			// Roll back any partial changes if multiple privileges were requested.
+			if (ok && pPrevState->PrivilegeCount > 0)
+			{
+				AdjustTokenPrivileges(hToken, FALSE, pPrevState, 0, NULL, NULL);
+			}
+			HeapFree(hHeap, 0, pPrevState);
+		}
+		SetLastError(dwErr);
+		return FALSE;
+	}
+
+	if (ppPreviousState != NULL)
+	{
+		*ppPreviousState = pPrevState;
+	}
+	return TRUE;
+}
+
+// RAII guard for temporarily enabling privileges on the current process (or thread) token
+// without leaking handles or clobbering already-enabled privileges.
+class ScopedPrivileges
+{
+public:
+	ScopedPrivileges(const LPCWSTR* lpszPrivileges, DWORD dwCount) noexcept
+	{
+		// TOKEN_QUERY is required by AdjustTokenPrivileges when capturing PreviousState.
+		if (!OpenProcessToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &m_hToken))
+		{
+			m_dwError = GetLastError();
+			TRACE_PRINT1("OpenProcessToken(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY) failed: %#x\n", m_dwError);
+			return;
+		}
+
+		if (!SetPrivileges(m_hToken, lpszPrivileges, dwCount, TRUE, &m_pPrevState))
+		{
+			m_dwError = GetLastError();
+			CloseHandle(m_hToken);
+			m_hToken = NULL;
+			return;
+		}
+
+		m_bActive = TRUE;
+	}
+
+	~ScopedPrivileges() noexcept
+	{
+		if (m_pPrevState != NULL)
+		{
+			if (m_hToken != NULL && m_pPrevState->PrivilegeCount > 0)
+			{
+				AdjustTokenPrivileges(m_hToken, FALSE, m_pPrevState, 0, NULL, NULL);
+			}
+			HeapFree(GetProcessHeap(), 0, m_pPrevState);
+		}
+		if (m_hToken != NULL)
+		{
+			CloseHandle(m_hToken);
+		}
+	}
+
+	ScopedPrivileges(const ScopedPrivileges&) = delete;
+	ScopedPrivileges& operator=(const ScopedPrivileges&) = delete;
+	ScopedPrivileges(ScopedPrivileges&&) = delete;
+	ScopedPrivileges& operator=(ScopedPrivileges&&) = delete;
+
+	BOOL Succeeded() const noexcept { return m_bActive; }
+	DWORD Error() const noexcept { return m_dwError; }
+
+private:
+	HANDLE m_hToken = NULL;
+	PTOKEN_PRIVILEGES m_pPrevState = NULL;
+	BOOL m_bActive = FALSE;
+	DWORD m_dwError = ERROR_SUCCESS;
+};
 
 _Must_inspect_result_
 _Success_(return != INVALID_HANDLE_VALUE)
-static HANDLE getDeviceHandleInternal(_In_ LPCWSTR SymbolicLink, _Out_ _On_failure_(_Out_range_(1,MAXDWORD)) DWORD *pdwError) noexcept
+static HANDLE getDeviceHandleInternal(_In_ HANDLE hClientProcess, _In_ LPCWSTR SymbolicLink, _Out_ _On_failure_(_Out_range_(1,MAXDWORD)) DWORD *pdwError) noexcept
 {
 	HANDLE hFile = INVALID_HANDLE_VALUE;
 	HANDLE hFileDup;
 	BOOL bResult;
-	HANDLE hClientProcess;
 	*pdwError = ERROR_SUCCESS;
 #define SYMBOLIC_LINK_PREFIX (L"\\\\.\\Global\\" NPF_DEVICE_NAMES_PREFIX)
 	static const size_t SYMBOLIC_LINK_PREFIX_LEN = wcslen(SYMBOLIC_LINK_PREFIX);
 
-	if (0 != _wcsnicmp(SymbolicLink, SYMBOLIC_LINK_PREFIX, SYMBOLIC_LINK_PREFIX_LEN))
+	if (0 != _wcsnicmp(SymbolicLink, SYMBOLIC_LINK_PREFIX, SYMBOLIC_LINK_PREFIX_LEN)
+			|| NULL != wcsstr(SymbolicLink, L".."))
 	{
 		*pdwError = ERROR_BAD_PATHNAME;
 		return INVALID_HANDLE_VALUE;
@@ -131,14 +295,6 @@ static HANDLE getDeviceHandleInternal(_In_ LPCWSTR SymbolicLink, _Out_ _On_failu
 	{
 		*pdwError = GetLastError();
 		TRACE_PRINT1("CreateFileW failed, GLE=%d.\n", *pdwError);
-		return INVALID_HANDLE_VALUE;
-	}
-	hClientProcess = OpenProcess(PROCESS_DUP_HANDLE, FALSE, g_sourcePID);
-	if (hClientProcess == NULL)
-	{
-		*pdwError = GetLastError();
-		TRACE_PRINT1("OpenProcess failed, GLE=%d.\n", *pdwError);
-		CloseHandle(hFile);
 		return INVALID_HANDLE_VALUE;
 	}
 
@@ -161,141 +317,259 @@ static HANDLE getDeviceHandleInternal(_In_ LPCWSTR SymbolicLink, _Out_ _On_failu
 	{
 		TRACE_PRINT1("Duplicated handle: %08p.\n", hFileDup);
 	}
-	CloseHandle(hClientProcess);
 	return hFileDup;
 }
 
+// Windows pipe names are limited to 256 chars total (including "\\.\pipe\").
+#define PIPE_PREFIX "\\\\.\\pipe\\"
+#define MAX_PIPE_NAME_LEN 256
+#define MAX_PIPE_NAME_PART_LEN (MAX_PIPE_NAME_LEN - sizeof(PIPE_PREFIX) + 1)
+
 BOOL createPipe(LPCSTR pipeName) noexcept
 {
-	BOOL   fConnected = FALSE; 
-	DWORD  dwThreadId = 0; 
-	HANDLE hPipe = INVALID_HANDLE_VALUE, hThread = NULL; 
+	BOOL   fConnected = FALSE;
+	CHAR lpszPipename[MAX_PIPE_NAME_LEN + 1];
+
+	if (pipeName == NULL || pipeName[0] == '\0')
+	{
+		TRACE_PRINT("Invalid empty pipe name\n");
+		return FALSE;
+	}
+	if (g_sourcePID <= 0)
+	{
+		TRACE_PRINT("Invalid source PID\n");
+		return FALSE;
+	}
+
+
+	size_t nameLen = strnlen(pipeName, MAX_PIPE_NAME_LEN);
+	if (nameLen >= MAX_PIPE_NAME_PART_LEN || strpbrk(pipeName, "\\/") != NULL)
+	{
+		TRACE_PRINT("Pipe name too long or contains path separators\n");
+		return FALSE;
+	}
+
+	if (sprintf_s(&lpszPipename[0], sizeof(lpszPipename), PIPE_PREFIX "%s", pipeName) < 0)
+	{
+		TRACE_PRINT("Failed to format pipe name\n");
+		return FALSE;
+	}
+
+	BOOL result = FALSE;
 	HANDLE hHeap = GetProcessHeap();
-	char lpszPipename[BUFSIZE];
-	sprintf_s(lpszPipename, BUFSIZE, "\\\\.\\pipe\\%s", pipeName);
-	
-	// Create a DACL that allows only the same user as the PID we were given to access the pipe
-	HANDLE hProc = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, g_sourcePID);
-	if (hProc == NULL)
-	{
-		TRACE_PRINT1("OpenProcess(PROCESS_QUERY_INFORMATION) failed: %#x\n", GetLastError());
-		return FALSE;
+	HANDLE hProc = NULL;
+	HANDLE hClientToken = NULL;
+	HANDLE hServerToken = NULL;
+	PACL pDacl = NULL;
+	PACL pSacl = NULL;
+	SECURITY_DESCRIPTOR sd = {};
+	SECURITY_ATTRIBUTES sa = {};
+
+	do {
+		{
+			// Best-effort SeDebugPrivilege so OpenProcess works across different user SIDs
+			// (e.g., OTS UAC). Do not fail if the helper itself lacks SeDebugPrivilege.
+			const LPCWSTR privs[] = { SE_DEBUG_NAME };
+			ScopedPrivileges debugPriv(privs, 1); // best-effort; OpenProcess still runs if not held
+			hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, g_sourcePID);
+		}
+
+		if (hProc == NULL)
+		{
+			TRACE_PRINT1("OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION) failed: %#x\n", GetLastError());
+			break;
+		}
+
+		if (!OpenProcessToken(hProc, TOKEN_QUERY, &hClientToken))
+		{
+			TRACE_PRINT1("OpenProcessToken(client, TOKEN_QUERY) failed: %#x\n", GetLastError());
+			break;
+		}
+
+		struct {
+			TOKEN_USER tokenUser;
+			BYTE buffer[SECURITY_MAX_SID_SIZE];
+		} clientUserBuf{}, serverUserBuf{};
+		DWORD dwTokenSize = 0;
+
+		if (!GetTokenInformation(hClientToken, TokenUser, &clientUserBuf.tokenUser, sizeof(clientUserBuf), &dwTokenSize) ||
+				clientUserBuf.tokenUser.User.Sid == nullptr ||
+				!IsValidSid(clientUserBuf.tokenUser.User.Sid))
+		{
+			TRACE_PRINT1("GetTokenInformation(client) failed: %#x\n", GetLastError());
+			break;
+		}
+		CloseHandle(hClientToken);
+		hClientToken = NULL;
+
+		if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &hServerToken) ||
+				!GetTokenInformation(hServerToken, TokenUser, &serverUserBuf.tokenUser, sizeof(serverUserBuf), &dwTokenSize) ||
+				serverUserBuf.tokenUser.User.Sid == nullptr ||
+				!IsValidSid(serverUserBuf.tokenUser.User.Sid))
+		{
+			TRACE_PRINT1("GetTokenInformation(server) failed: %#x\n", GetLastError());
+			break;
+		}
+		CloseHandle(hServerToken);
+		hServerToken = NULL;
+
+		if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION))
+		{
+			TRACE_PRINT1("InitializeSecurityDescriptor failed: %#x\n", GetLastError());
+			break;
+		}
+
+		// DACL: Grant the server's own SID full control (needed for subsequent instances),
+		// and grant the client SID only read/write (no FILE_CREATE_PIPE_INSTANCE / WRITE_DAC).
+		PSID pServerSid = serverUserBuf.tokenUser.User.Sid;
+		PSID pClientSid = clientUserBuf.tokenUser.User.Sid;
+		BOOL sameSid = EqualSid(pServerSid, pClientSid);
+
+		DWORD cbDacl = sizeof(ACL) + (sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD)) + GetLengthSid(pServerSid);
+		if (!sameSid)
+		{
+			cbDacl += (sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD)) + GetLengthSid(pClientSid);
+		}
+
+		pDacl = static_cast<PACL>(HeapAlloc(hHeap, 0, cbDacl));
+		if (pDacl == NULL || !InitializeAcl(pDacl, cbDacl, ACL_REVISION))
+		{
+			TRACE_PRINT1("InitializeAcl(DACL) failed: %#x\n", GetLastError());
+			break;
+		}
+
+		if (!AddAccessAllowedAce(pDacl, ACL_REVISION, FILE_ALL_ACCESS, pServerSid))
+		{
+			TRACE_PRINT1("AddAccessAllowedAce(server) failed: %#x\n", GetLastError());
+			break;
+		}
+
+		// FILE_GENERIC_WRITE includes FILE_CREATE_PIPE_INSTANCE, so be more specific
+		if (!sameSid && !AddAccessAllowedAce(pDacl, ACL_REVISION,
+					FILE_READ_DATA |
+					FILE_WRITE_DATA |
+					FILE_READ_ATTRIBUTES |
+					FILE_WRITE_ATTRIBUTES |
+					READ_CONTROL |
+					SYNCHRONIZE, pClientSid))
+		{
+			TRACE_PRINT1("AddAccessAllowedAce(client) failed: %#x\n", GetLastError());
+			break;
+		}
+
+		if (!SetSecurityDescriptorDacl(&sd, TRUE, pDacl, FALSE))
+		{
+			TRACE_PRINT1("SetSecurityDescriptorDacl failed: %#x\n", GetLastError());
+			break;
+		}
+
+		// SACL: Enforce Medium Mandatory Integrity Level to block Low-IL / AppContainer sandboxes.
+		// If necessary, we may choose to lift this requirement in the future,
+		// pending a full security evaluation.
+		SID mediumLabelSid = { SID_REVISION, 1, SECURITY_MANDATORY_LABEL_AUTHORITY, { SECURITY_MANDATORY_MEDIUM_RID } };
+		DWORD cbSacl = sizeof(ACL) + sizeof(SYSTEM_MANDATORY_LABEL_ACE) - sizeof(DWORD) + GetLengthSid(&mediumLabelSid);
+		pSacl = static_cast<PACL>(HeapAlloc(hHeap, 0, cbSacl));
+		if (pSacl == NULL || !InitializeAcl(pSacl, cbSacl, ACL_REVISION) ||
+				!AddMandatoryAce(pSacl, ACL_REVISION, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP | SYSTEM_MANDATORY_LABEL_NO_READ_UP, &mediumLabelSid) ||
+				!SetSecurityDescriptorSacl(&sd, TRUE, pSacl, FALSE))
+		{
+			TRACE_PRINT1("Mandatory label setup failed: %#x\n", GetLastError());
+			break;
+		}
+		result = TRUE;
+	} while (FALSE);
+	if (!result) {
+		goto cleanup;
 	}
-	HANDLE hToken;
-	if (!OpenProcessToken(hProc, TOKEN_READ, &hToken))
-	{
-		TRACE_PRINT1("OpenProcessToken(TOKEN_READ) failed: %#x\n", GetLastError());
-		CloseHandle(hProc);
-		return FALSE;
-	}
-	struct {
-		TOKEN_USER tokenUser;
-		BYTE buffer[SECURITY_MAX_SID_SIZE];
-	} tokenInfoBuffer;
-	DWORD dwTokenSize;
-	ZeroMemory(&tokenInfoBuffer, sizeof(tokenInfoBuffer));
-	if (!GetTokenInformation(hToken, TokenUser, &tokenInfoBuffer.tokenUser, sizeof(tokenInfoBuffer), &dwTokenSize))
-	{
-		TRACE_PRINT1("GetTokenInformation failed: %#x\n", GetLastError());
-		CloseHandle(hToken);
-		CloseHandle(hProc);
-		return FALSE;
-	}
-	CloseHandle(hToken);
-	CloseHandle(hProc);
-	if (!IsValidSid(tokenInfoBuffer.tokenUser.User.Sid))
-	{
-		TRACE_PRINT("Invalid owner SID\n");
-		return FALSE;
-	}
-	SECURITY_DESCRIPTOR sd;
-	if (!InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION))
-	{
-		TRACE_PRINT1("InitializeSecurityDescriptor failed: %#x\n", GetLastError());
-		return FALSE;
-	}
-	DWORD cbDacl = sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) - sizeof(DWORD);
-	cbDacl += GetLengthSid(tokenInfoBuffer.tokenUser.User.Sid);
-	PACL pDacl = (PACL) HeapAlloc(hHeap, 0, cbDacl);
-	if (pDacl == NULL)
-	{
-		TRACE_PRINT("Allocate for DACL failed\n");
-		return FALSE;
-	}
-	if (!InitializeAcl(pDacl,cbDacl,ACL_REVISION))
-	{
-		TRACE_PRINT1("InitializeACL failed: %#x\n", GetLastError());
-		HeapFree(hHeap, 0, pDacl);
-		return FALSE;
-	}
-	if (!AddAccessAllowedAce(pDacl, ACL_REVISION, GENERIC_ALL, tokenInfoBuffer.tokenUser.User.Sid))
-	{
-		TRACE_PRINT1("AddAccessAllowedAce failed: %#x\n", GetLastError());
-		HeapFree(hHeap, 0, pDacl);
-		return FALSE;
-	}
-	if (!SetSecurityDescriptorDacl(&sd, TRUE, pDacl, FALSE))
-	{
-		TRACE_PRINT1("SetSecurityDescriptorDacl failed: %#x\n", GetLastError());
-		return FALSE;
-	}
-	SECURITY_ATTRIBUTES sa = { sizeof sa, &sd, FALSE };
+
+	BOOL isFirstInstance = TRUE;
+	sa = { sizeof sa, &sd, FALSE };
 	// The main loop creates an instance of the named pipe and
 	// then waits for a client to connect to it. When the client
 	// connects, a thread is created to handle communications
 	// with that client, and this loop is free to wait for the
 	// next client connect request. It is an infinite loop.
 
-	for (;;)
+	result = FALSE;
 	{
-		TRACE_PRINT1("\nPipe Server: Main thread awaiting client connection on %s\n", lpszPipename);
-		hPipe = CreateNamedPipeA( 
-			lpszPipename,             // pipe name 
-			PIPE_ACCESS_DUPLEX,       // read/write access 
-			PIPE_TYPE_MESSAGE |       // message type pipe 
-			PIPE_READMODE_MESSAGE |   // message-read mode 
-			PIPE_WAIT,                // blocking mode 
-			PIPE_UNLIMITED_INSTANCES, // max. instances  
-			RESPONSE_SIZE,            // output buffer size
-			REQUEST_SIZE,             // input buffer size
-			0,                        // client time-out
-			&sa);                    // default security attribute
-
-		if (hPipe == INVALID_HANDLE_VALUE)
+		// SeDebugPrivilege is set for the process while handling clients in
+		// order to be able to call DuplicateHandle(). If we want to enable it
+		// only in a more narrow scope, we will have to deal with thread
+		// concurrency issues.
+		const LPCWSTR debugprivs[] = { SE_DEBUG_NAME };
+		ScopedPrivileges debugPriv(debugprivs, 1);
+		for (;;)
 		{
-			TRACE_PRINT1("CreateNamedPipe failed, GLE=%d.\n", GetLastError());
-			return FALSE;
-		}
-
-		fConnected = ConnectNamedPipe(hPipe, NULL) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
-
-		if (fConnected)
-		{
-			// Create a thread for this client.
-			hThread = CreateThread(
-				NULL,              // no security attribute
-				0,                 // default stack size
-				InstanceThread,    // thread proc
-				hPipe,             // thread parameter
-				0,                 // not suspended
-				&dwThreadId);      // returns thread ID
-
-			if (hThread == NULL)
+			TRACE_PRINT1("\nPipe Server: Main thread awaiting client connection on %s\n", lpszPipename);
+			HANDLE hPipe = INVALID_HANDLE_VALUE;
 			{
-				TRACE_PRINT1("CreateThread failed, GLE=%d.\n", GetLastError());
-				return FALSE;
+				const LPCWSTR securityprivs[] = { SE_SECURITY_NAME };
+				ScopedPrivileges securityPriv(securityprivs, 1);
+				const DWORD openMode = PIPE_ACCESS_DUPLEX | (isFirstInstance ? FILE_FLAG_FIRST_PIPE_INSTANCE : 0);
+				hPipe = CreateNamedPipeA(
+						&lpszPipename[0],             // pipe name
+						openMode,
+						PIPE_REJECT_REMOTE_CLIENTS |
+						PIPE_TYPE_MESSAGE |       // message type pipe
+						PIPE_READMODE_MESSAGE |   // message-read mode
+						PIPE_WAIT,                // blocking mode
+						PIPE_UNLIMITED_INSTANCES, // max. instances
+						RESPONSE_SIZE,            // output buffer size
+						REQUEST_SIZE,             // input buffer size
+						0,                        // client time-out
+						&sa);                    // default security attribute
 			}
-			else CloseHandle(hThread); 
-		} 
-		else 
-			// The client could not connect, so close the pipe. 
-			CloseHandle(hPipe); 
+
+			if (hPipe == INVALID_HANDLE_VALUE)
+			{
+				TRACE_PRINT1("CreateNamedPipe failed, GLE=%d.\n", GetLastError());
+				goto cleanup;
+			}
+			isFirstInstance = FALSE;
+
+			fConnected = ConnectNamedPipe(hPipe, NULL) ? TRUE : (GetLastError() == ERROR_PIPE_CONNECTED);
+
+			if (fConnected)
+			{
+				InterlockedIncrement(&g_ThreadCounter);
+				unsigned int threadId = 0;
+				// Create a thread for this client.
+				HANDLE hThread = (HANDLE)_beginthreadex(
+						NULL,              // no security attribute
+						0,                 // default stack size
+						InstanceThread,    // thread proc
+						hPipe,             // thread parameter
+						0,                 // not suspended
+						&threadId);      // returns thread ID
+
+				if (hThread == NULL)
+				{
+					TRACE_PRINT1("CreateThread failed, GLE=%d.\n", GetLastError());
+					InterlockedDecrement(&g_ThreadCounter);
+					CloseHandle(hPipe);
+					goto cleanup;
+				}
+				CloseHandle(hThread);
+			}
+			else
+			{
+				CloseHandle(hPipe);
+			}
+		}
 	}
-	HeapFree(hHeap, 0, pDacl);
-	return TRUE; 
+
+	result = TRUE;
+
+cleanup:
+	if (hServerToken != NULL) CloseHandle(hServerToken);
+	if (hClientToken != NULL) CloseHandle(hClientToken);
+	if (hProc != NULL) CloseHandle(hProc);
+	if (pSacl != NULL) HeapFree(hHeap, 0, pSacl);
+	if (pDacl != NULL) HeapFree(hHeap, 0, pDacl);
+	return result;
 }
 
-DWORD WINAPI InstanceThread(LPVOID lpvParam)
+unsigned int __stdcall InstanceThread(void *lpvParam)
 // This routine is a thread processing function to read from and reply to a client
 // via the open pipe connection passed from the main loop. Note this allows
 // the main loop to continue executing, potentially creating more threads of
@@ -307,8 +581,9 @@ DWORD WINAPI InstanceThread(LPVOID lpvParam)
 	NPCAP_HELPER_RESPONSE Reply = {};
 
 	DWORD cbBytesRead = 0, cbWritten = 0;
+	DWORD dwRet = ERROR_SUCCESS;
 	BOOL fSuccess = FALSE;
-	HANDLE hPipe  = NULL;
+	HANDLE hPipe = INVALID_HANDLE_VALUE;
 	TRACE_ENTER("InstanceThread");
 
 	// Do some extra error checking since the app will keep running even if this
@@ -319,7 +594,8 @@ DWORD WINAPI InstanceThread(LPVOID lpvParam)
 		TRACE_PRINT( "\nERROR - Pipe Server Failure:\n");
 		TRACE_PRINT( "   InstanceThread got an unexpected NULL value in lpvParam.\n");
 		TRACE_PRINT( "   InstanceThread exiting.\n");
-		return ERROR_INVALID_PARAMETER;
+		dwRet = ERROR_INVALID_PARAMETER;
+		goto thread_exit;
 	}
 
 	// Print verbose messages. In production code, this should be for debugging only.
@@ -328,10 +604,42 @@ DWORD WINAPI InstanceThread(LPVOID lpvParam)
 	// The thread's parameter is a handle to a pipe object instance.
 
 	hPipe = lpvParam;
+	if (hPipe == INVALID_HANDLE_VALUE)
+	{
+		dwRet = ERROR_INVALID_PARAMETER;
+		goto thread_exit;
+	}
+
+	// Get PID and handle to client process.
+	// The process itself may not be running as the same user that we allowed
+	// to access the pipe, but that is okay. We want to allow that sort of
+	// impersonation/delegation.
+	HANDLE hClientProcess = INVALID_HANDLE_VALUE;
+	do {
+		ULONG clientPID = 0;
+		if (!GetNamedPipeClientProcessId(hPipe, &clientPID))
+		{
+			dwRet = GetLastError();
+			goto thread_exit;
+		}
+		if (clientPID == 0) {
+			dwRet = ERROR_INVALID_HANDLE;
+			goto thread_exit;
+		}
+		const LPCWSTR privs[] = { SE_DEBUG_NAME };
+		ScopedPrivileges debugPriv(privs, 1);
+		hClientProcess = OpenProcess(PROCESS_DUP_HANDLE, FALSE, clientPID);
+		if (hClientProcess == NULL)
+		{
+			dwRet = GetLastError();
+			goto thread_exit;
+		}
+	} while (0);
 
 	// Loop until done reading
 	while (1)
 	{
+		memset(&Request, 0, sizeof(Request));
 		// Read client requests from the pipe. This simplistic code only allows messages
 		// up to REQUEST_SIZE characters in length.
 		fSuccess = ReadFile(
@@ -354,18 +662,20 @@ DWORD WINAPI InstanceThread(LPVOID lpvParam)
 			break;
 		}
 
-        // Validate incoming message size
-        if (cbBytesRead < offsetof(NPCAP_HELPER_REQUEST, deviceName) ||
-                cbBytesRead != Request.requestSize) {
-            Reply.version = NPCAP_HELPER_PROTOCOL_VERSION;
-            Reply.responseSize = RESPONSE_SIZE;
-			Reply.handle = reinterpret_cast<ULONG_PTR>(INVALID_HANDLE_VALUE);
-            Reply.status = ERROR_BAD_LENGTH;
-        }
-        else {
-            // Process the incoming message.
-            GetAnswerToRequest(&Request, &Reply);
-        }
+		// Validate incoming message size
+		if (cbBytesRead < offsetof(NPCAP_HELPER_REQUEST, deviceName) ||
+				Request.requestSize > sizeof(NPCAP_HELPER_REQUEST) ||
+				cbBytesRead != Request.requestSize ||
+				wcsnlen(&Request.deviceName[0], _countof(Request.deviceName)) >= _countof(Request.deviceName)) {
+			Reply.version = NPCAP_HELPER_PROTOCOL_VERSION;
+			Reply.responseSize = RESPONSE_SIZE;
+			Reply.handle = HANDLE_TO_WIRE(INVALID_HANDLE_VALUE);
+			Reply.status = ERROR_BAD_LENGTH;
+		}
+		else {
+			// Process the incoming message.
+			GetAnswerToRequest(hClientProcess, &Request, &Reply);
+		}
 
 		// Write the reply to the pipe.
 		fSuccess = WriteFile(
@@ -382,36 +692,47 @@ DWORD WINAPI InstanceThread(LPVOID lpvParam)
 		}
 	}
 
-	// Flush the pipe to allow the client to read the pipe's contents
-	// before disconnecting. Then disconnect the pipe, and close the
-	// handle to this pipe instance.
+thread_exit:
+	if (hClientProcess != INVALID_HANDLE_VALUE)
+	{
+		CloseHandle(hClientProcess);
+	}
 
-	FlushFileBuffers(hPipe);
-	DisconnectNamedPipe(hPipe);
-	CloseHandle(hPipe);
+	if (hPipe != INVALID_HANDLE_VALUE)
+	{
+		// Flush the pipe to allow the client to read the pipe's contents
+		// before disconnecting. Then disconnect the pipe, and close the
+		// handle to this pipe instance.
+
+		FlushFileBuffers(hPipe);
+		DisconnectNamedPipe(hPipe);
+		CloseHandle(hPipe);
+	}
 
 	TRACE_EXIT("InstanceThread");
 	terminateSelf();
-	return 1;
+	return dwRet;
 }
 
 _Use_decl_annotations_
-VOID GetAnswerToRequest( const NPCAP_HELPER_REQUEST *pRequest,
+VOID GetAnswerToRequest( HANDLE hClientProcess, const NPCAP_HELPER_REQUEST *pRequest,
 						NPCAP_HELPER_RESPONSE *pReply) noexcept
 {
-    pReply->version = NPCAP_HELPER_PROTOCOL_VERSION;
-    pReply->responseSize = RESPONSE_SIZE;
-    pReply->handle = reinterpret_cast<ULONG_PTR>(INVALID_HANDLE_VALUE);
+	pReply->version = NPCAP_HELPER_PROTOCOL_VERSION;
+	pReply->responseSize = RESPONSE_SIZE;
+	pReply->handle = HANDLE_TO_WIRE(INVALID_HANDLE_VALUE);
 
-    if (pRequest->version != NPCAP_HELPER_PROTOCOL_VERSION) {
-        pReply->status = RPC_S_INVALID_VERS_OPTION;
-    }
-    else if (pRequest->operation != NPCAP_HELPER_REQUEST_OP_HANDLE) {
-        pReply->status = RPC_S_CANNOT_SUPPORT;
-    }
-    else {
-        pReply->handle = reinterpret_cast<ULONG_PTR>(getDeviceHandleInternal(pRequest->deviceName, &pReply->status));
-    }
+	if (pRequest->version != NPCAP_HELPER_PROTOCOL_VERSION) {
+		pReply->status = RPC_S_INVALID_VERS_OPTION;
+	}
+	else if (pRequest->operation != NPCAP_HELPER_REQUEST_OP_HANDLE) {
+		pReply->status = RPC_S_CANNOT_SUPPORT;
+	}
+	else {
+		pReply->handle = HANDLE_TO_WIRE(getDeviceHandleInternal(
+					hClientProcess, &pRequest->deviceName[0],
+					&pReply->status));
+	}
 }
 
 int main(int argc, char* argv[])
@@ -421,16 +742,17 @@ int main(int argc, char* argv[])
 	{
 		return -1;
 	}
-	else
-	{
-		pipeName = argv[1];
-		g_sourcePID = atoi(argv[2]);
+
+	pipeName = argv[1];
+	_set_errno(0);
+	unsigned long pidarg = strtoul(argv[2], nullptr, 0);
+	if (errno != 0 || pidarg == 0 || pidarg >= MAXDWORD) {
+		return -2;
 	}
+	g_sourcePID = static_cast<DWORD>(pidarg);
 
 	createPipe(pipeName);
 
-#pragma warning(suppress: 6031)
-	getchar();
 	return 0;
 }
 

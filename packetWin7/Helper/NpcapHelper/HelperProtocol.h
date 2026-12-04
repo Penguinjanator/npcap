@@ -88,5 +88,10 @@ typedef struct _NPCAP_HELPER_RESPONSE
     DWORD version;
     DWORD responseSize;
     DWORD status;
-    ULONG_PTR handle;
+    ULONG64 handle;
 } NPCAP_HELPER_RESPONSE;
+
+#define HANDLE_TO_WIRE(_Handle) \
+	(static_cast<ULONG64>(reinterpret_cast<ULONG_PTR>(_Handle)))
+#define WIRE_TO_HANDLE(_Wire) \
+    (reinterpret_cast<HANDLE>(static_cast<ULONG_PTR>(_Wire)))
